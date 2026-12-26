@@ -5,6 +5,7 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import argparse
+import builtins
 import fcntl
 import hashlib
 import os
@@ -20,8 +21,10 @@ from urllib.parse import urlparse
 from urllib.parse import urlunparse
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from multiprocessing import RLock
 from multiprocessing.pool import ThreadPool
+from threading import Event
 from contextlib import contextmanager
 
 import couchdb
@@ -32,6 +35,84 @@ import pylru
 import requests
 
 import _thread
+
+
+OUTPUT_LOCK = RLock()
+CHECKPOINT_VERSION = 2
+
+
+class RemoteRequestAborted(RuntimeError):
+    """A worker stopped before another request after a remote hard stop."""
+
+
+class RemoteRequestStop:
+    def __init__(self):
+        self._event = Event()
+        self._lock = RLock()
+        self._status = None
+
+    def check(self):
+        if self._event.is_set():
+            raise RemoteRequestAborted(
+                f"HTTP {self._status} encountered by another worker; "
+                "stopping before another request"
+            )
+
+    def stop(self, status):
+        with self._lock:
+            if not self._event.is_set():
+                self._status = status
+                self._event.set()
+
+
+def retry_after_hint(headers):
+    """Return a safe, normalized server backoff hint for scraper logs."""
+    value = headers.get("Retry-After")
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdecimal() and len(value) <= 7:
+        return f"{int(value)} seconds"
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when.tzinfo is None:
+        return None
+    return when.astimezone(timezone.utc).isoformat()
+
+
+def resume_start_page(session_doc, explicit_start=None):
+    """Replay legacy sessions whose checkpoint could run ahead of workers."""
+    if explicit_start:
+        return explicit_start, False
+    if session_doc.get("checkpoint_version") == CHECKPOINT_VERSION:
+        return session_doc.get("last_page_name"), False
+    return None, True
+
+
+def process_pages(pages, process, update_session, workers=0):
+    """Checkpoint only the contiguous prefix whose page work has completed."""
+    def process_and_name(page):
+        process(page)
+        return page.name
+
+    if workers:
+        with ThreadPool(processes=workers) as pool:
+            # imap yields results in input order, even if later workers finish
+            # first. A failed page therefore cannot be skipped on resume.
+            for title in pool.imap(process_and_name, pages):
+                update_session(title)
+    else:
+        for page in pages:
+            process(page)
+            update_session(page.name)
+
+
+def print(*args, **kwargs):
+    """Keep scraper output from concurrent page workers on complete lines."""
+    with OUTPUT_LOCK:
+        builtins.print(*args, **kwargs)
 
 
 def fix_server_url(general_siteinfo):
@@ -66,13 +147,32 @@ def fix_server_url(general_siteinfo):
     return server
 
 
+def read_api(site, action, **kwargs):
+    # cppreference's current API returns an HTML page for POST requests, while
+    # its read-only GET API returns the expected JSON response.
+    if site.host in {"en.cppreference.com", "ru.cppreference.com"}:
+        kwargs["http_method"] = "GET"
+    return site.api(action, **kwargs)
+
+
+def configure_cppreference_listing(pages):
+    """Keep the standard image fields in an order accepted by ru.cppreference."""
+    def load_chunk():
+        pages.args["iiprop"] = "url|timestamp|user|comment|size|sha1|metadata|archivename"
+        return mwclient.listing.List.load_chunk(pages)
+
+    pages.load_chunk = load_chunk
+    return pages
+
+
 def update_siteinfo(site, couch_server, db_name):
     try:
         siteinfo_db = couch_server.create("siteinfo")
     except couchdb.PreconditionFailed:
         siteinfo_db = couch_server["siteinfo"]
 
-    siteinfo = site.api(
+    siteinfo = read_api(
+        site,
         "query",
         meta="siteinfo",
         siprop="general|interwikimap|rightsinfo|statistics|namespaces",
@@ -280,10 +380,21 @@ def redirects_to(site, from_title):
     """Same as mwclient.page.Page.redirects_to except it returns page and fragment
     in a named tuple instead of just target page
     """
-    info = site.api("query", prop="pageprops", titles=from_title, redirects="")["query"]
+    info = read_api(site, "query", prop="pageprops", titles=from_title, redirects="")["query"]
+    # MediaWiki normalizes titles (including non-breaking spaces) before
+    # reporting the source of a redirect. Compare against that normalized
+    # source, not the spelling passed to the API.
+    source_title = from_title
+    for change in info.get("normalized", ()):
+        if change["from"] == source_title:
+            source_title = change["to"]
     if "redirects" in info:
         for page in info["redirects"]:
-            if page["from"] == from_title:
+            if page["from"] == source_title:
+                # Some wikis emit a malformed redirect with an empty target
+                # but still have parseable content at the source title.
+                if not page.get("to"):
+                    return None
                 return Redirect(
                     page=mwclient.page.Page(site, page["to"]),
                     fragment=page.get("tofragment", ""),
@@ -316,16 +427,18 @@ def flock(path):
     with open(path, "w") as lock_fd:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            yield
         except IOError as ex:
             if ex.errno == 11:
                 print(
                     "Scrape for this host is already in progress. "
                     "Use --speed option instead of starting multiple processes."
                 )
-            raise SystemExit(1)
+                raise SystemExit(1) from ex
+            raise
+        try:
+            yield
         finally:
-            lock_fd.close()
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
 
 
 def fmt_mw_tms(dt):
@@ -334,6 +447,7 @@ def fmt_mw_tms(dt):
 
 def main():
     args = parse_args()
+    full_listing = not (args.titles or args.changes_since or args.recent)
 
     if args.max_retries < 0 or args.retry_timeout < 0:
         raise ValueError("Retry limits must be non-negative")
@@ -359,10 +473,14 @@ def main():
         scheme, host = scheme_and_host(site_host)
         db_name = session_doc["db_name"]
         session_doc["resumed_at"] = datetime.now(timezone.utc).isoformat()
-        if args.start:
-            start_page_name = args.start
+        if full_listing:
+            start_page_name, legacy_checkpoint = resume_start_page(session_doc, args.start)
+            if legacy_checkpoint:
+                print("Legacy checkpoint may include unfinished pages; re-enumerating from start")
+            session_doc["last_page_name"] = start_page_name
+            session_doc["checkpoint_version"] = CHECKPOINT_VERSION
         else:
-            start_page_name = session_doc.get("last_page_name", args.start)
+            start_page_name = args.start
         if args.desc:
             descending = True
         else:
@@ -388,6 +506,7 @@ def main():
             "site": site_host,
             "db_name": db_name,
             "descending": descending,
+            "checkpoint_version": CHECKPOINT_VERSION,
         }
         current_doc = sessions_db.get("$current", {})
         current_doc["session_id"] = session_id
@@ -467,11 +586,17 @@ def main():
             start=start_page_name,
             namespace=args.namespace,
             dir="descending" if descending else "ascending",
+            # WikiReality stalls part-way through 500-page generator responses;
+            # its 50-page API responses complete reliably.
+            api_chunk_size=50 if host == "wikireality.ru" else None,
         )
+        if host == "ru.cppreference.com":
+            pages = configure_cppreference_listing(pages)
 
     # threads are updating the same session document,
     # we don't want to have conflicts
     lock = RLock()
+    remote_stop = RemoteRequestStop()
 
     def inc_count(count_name):
         with lock:
@@ -488,8 +613,10 @@ def main():
             sessions_db[session_id] = session_doc
 
     def process(page):
+        remote_stop.check()
         title = page.name
         if not page.exists:
+            remote_stop.check()
             print("Not found: %s" % title)
             inc_count("not_found")
             if args.delete_not_found:
@@ -507,9 +634,17 @@ def main():
         try:
             aliases = set()
             redirect_count = 0
-            while page.redirect:
+            malformed_redirect = False
+            while True:
+                remote_stop.check()
+                if not page.redirect:
+                    break
                 redirect_count += 1
                 redirect_target = redirects_to(site, page.name)
+                if redirect_target is None:
+                    print("Malformed redirect target, parsing source: %s" % page.name)
+                    malformed_redirect = True
+                    break
                 frag = redirect_target.fragment
                 if frag:
                     alias = (title, frag)
@@ -526,7 +661,8 @@ def main():
 
                 title = page.name
 
-            if page.redirect:
+            remote_stop.check()
+            if page.redirect and not malformed_redirect:
                 print("Failed to resolve redirect %s", title)
                 inc_count("failed_redirect")
                 return
@@ -566,27 +702,37 @@ def main():
                 )
             if args.delay:
                 time.sleep(args.delay)
-            parse = site.api("parse", page=title)
+            remote_stop.check()
+            parse = read_api(site, "parse", page=title)
         except KeyboardInterrupt as kbd:
             print("Caught KeyboardInterrupt", kbd)
             _thread.interrupt_main()
         except couchdb.ResourceConflict:
             print("Update conflict, skipping: %s" % title)
             return
+        except RemoteRequestAborted:
+            raise
         except requests.exceptions.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else None
             if status in (401, 403, 429):
+                remote_stop.stop(status)
                 print("HTTP %s while scraping %s; stopping to avoid further requests" % (status, title))
+                if status == 429 and exc.response is not None:
+                    hint = retry_after_hint(exc.response.headers)
+                    if hint:
+                        print("Server Retry-After: %s" % hint)
                 raise
-            print("Failed to process %s:" % title)
-            traceback.print_exc()
+            with OUTPUT_LOCK:
+                print("Failed to process %s:" % title)
+                traceback.print_exc()
             inc_count("error")
             if args.stop_on_error:
                 raise
             return
         except Exception:
-            print("Failed to process %s:" % title)
-            traceback.print_exc()
+            with OUTPUT_LOCK:
+                print("Failed to process %s:" % title)
+                traceback.print_exc()
             inc_count("error")
             if args.stop_on_error:
                 raise
@@ -604,8 +750,9 @@ def main():
             print("Update conflict, skipping: %s" % title)
             return
         except Exception:
-            print("Error handling title %r" % title)
-            traceback.print_exc()
+            with OUTPUT_LOCK:
+                print("Error handling title %r" % title)
+                traceback.print_exc()
             if args.stop_on_error:
                 raise
 
@@ -619,7 +766,6 @@ def main():
                 print("Already saw %s, skipping" % (title,))
                 continue
             seen[title] = True
-            update_session(title)
             yield page
 
     with flock(
@@ -627,14 +773,9 @@ def main():
             tempfile.gettempdir(), hashlib.sha1(host.encode("utf-8")).hexdigest()
         )
     ):
-        if args.speed and not args.delay:
-            pool = ThreadPool(processes=args.speed * 2)
-            for _result in pool.imap(process, ipages(pages)):
-                pass
-
-        else:
-            for page in ipages(pages):
-                process(page)
+        workers = args.speed * 2 if args.speed and not args.delay else 0
+        checkpoint = update_session if full_listing else lambda title: None
+        process_pages(ipages(pages), process, checkpoint, workers=workers)
 
 
 if __name__ == "__main__":
