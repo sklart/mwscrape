@@ -1,0 +1,46 @@
+name: Mwscrape CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Build source distribution and wheel
+        run: |
+          python -m pip install build
+          python -m build
+      - name: Install the built wheel
+        run: |
+          python -m pip install dist/*.whl
+          python -m pip check
+      - name: Run package doctests and smoke-test both CLI entry points
+        working-directory: ${{ runner.temp }}
+        run: |
+          python - <<'PY'
+          import doctest
+
+          from mwscrape import resolveconflicts, scrape
+
+          results = [
+              doctest.testmod(module, verbose=True)
+              for module in (scrape, resolveconflicts)
+          ]
+          if sum(result.attempted for result in results) == 0:
+              raise SystemExit("No doctests found")
+          raise SystemExit(any(result.failed for result in results))
+          PY
+          mwscrape --help
+          mwresolvec --help
